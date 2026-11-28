@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>EchoTrace · Mission replay</title>
+<style>
+:root{color-scheme:dark;--paper:#111b21;--line:#304049;--ink:#eaf4ef;--mint:#83e8bb;--dim:#acc0bc}
+*{box-sizing:border-box}body{margin:0;background:#0a1217;color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{max-width:1080px;margin:auto;padding:32px clamp(14px,4vw,48px)}
+header,.bar,.legend,.tools{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header{justify-content:space-between;border-bottom:1px solid var(--line);padding-bottom:18px}
+h1,h2,p{margin:0}h1{font-size:clamp(30px,5vw,52px);letter-spacing:-.055em}h2{font-size:20px}small,.muted,.legend{color:var(--dim)}
+article,aside{background:var(--paper);border:1px solid var(--line);border-radius:16px;padding:clamp(14px,2.4vw,26px);min-width:0}
+.layout{display:grid;grid-template-columns:1.45fr 1fr;gap:18px;margin:18px 0}.bar{justify-content:space-between;margin-bottom:16px}
+.grid{display:grid;grid-template-columns:1.4em repeat(8,minmax(0,1fr));gap:4px;align-items:center}.axis{text-align:center;color:var(--dim);font:12px monospace}
+.cell{border:1px solid #30444d;border-radius:5px;background:#19262e;aspect-ratio:1;display:grid;place-items:center;position:relative;font:bold clamp(13px,2.3vw,24px) monospace;color:#799092}
+.safe{background:#163e36;color:#a4ead3;border-color:#3c6c5c}.mine{color:#ffab9f;background:#462a2d}.agent{outline:2px solid var(--mint);outline-offset:-2px;color:#fff}
+.candidate:after{content:"";position:absolute;bottom:12%;right:12%;background:#f0c56c;width:6px;height:6px;border-radius:50%}
+.legend{gap:5px 14px;margin-top:14px;font-size:12px}.tools{margin-top:15px}button,.load,select{cursor:pointer;font:inherit;color:var(--ink);background:#21313a;border:1px solid #486069;border-radius:7px;padding:7px 12px}
+button:disabled,input:disabled{opacity:.45;cursor:default}button:focus-visible,input:focus-visible,select:focus-visible,.load:focus-within{outline:2px solid var(--mint)}
+#play,.load{background:var(--mint);color:#0e2922;font-weight:700}.load{position:relative}.load input{position:absolute;inset:0;width:100%;opacity:0;cursor:pointer}
+input[type=range]{flex:1;min-width:90px;accent-color:var(--mint)}dl{display:grid;grid-template-columns:auto 1fr;gap:8px 14px;margin:12px 0 20px}dt{color:var(--dim)}dd{margin:0;text-align:right;font-weight:600}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;color:#c8e6db;background:#0b161c;padding:12px;border-radius:8px;font:13px/1.6 monospace}
+details{margin-top:12px}summary{cursor:pointer}#notice{margin-top:10px;color:#d9cb9c;font-size:14px}
+@media(max-width:720px){.layout{grid-template-columns:1fr}.grid{gap:3px}main{padding-top:16px}}
+</style>
+<main><header><div><small>OPERATION DEAD DROP</small><h1>EchoTrace</h1></div>
+<label class="load">Open trace<input id="file" type="file" accept=".log,.jsonl,.txt,application/json"></label></header>
+<p id="notice" role="status">Opening trace.log…</p>
+<div class="layout"><article><div class="bar"><h2>Sector replay</h2><span id="turn">Awaiting trace</span></div>
+<div class="grid" id="board" aria-label="Sector grid, north at top"></div>
+<div class="legend"><span>◎ Agent</span><span>⌂ Home</span><span>✓ Safe</span><span>× Mine</span><span>· Visited</span><span>● Gold dot: possible file</span></div>
+<div class="tools"><button id="prev">Back</button><button id="play">Play</button><button id="next">Next</button>
+<select id="speed" aria-label="Replay speed"><option value="1000">1×</option><option value="500">2×</option><option value="250">4×</option></select></div>
+<div class="tools"><input id="slider" type="range" min="0" max="0" value="0" aria-label="Replay frame"><button id="deduce">File deduction</button></div></article>
+<aside><h2>Decision record</h2><dl id="stats"></dl><small>QUERY</small><pre id="ask">—</pre>
+<small>PROOF</small><pre id="proof">—</pre><details id="extra" hidden><summary>Resolution proof</summary><pre id="resolution"></pre></details>
+</aside></div></main>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+let rows=[], index=0, timer=null, request=0;
+function loadRows(source){
+  const lines=source.trim().split(/\r?\n/);
+  if(!source.trim()||lines.length>101)throw Error("Expected 1–101 JSON lines from EchoTrace.");
+  return lines.map((line,i)=>{
+    let e;try{e=JSON.parse(line)}catch{throw Error("Invalid JSON on line "+(i+1))}
+    const p=e?.terminal||e?.percept;
+    const point=c=>Array.isArray(c)&&c.length===2&&c.every(n=>Number.isInteger(n)&&n>=1&&n<=8);
+    if(!point(p?.pos)||!Number.isInteger(p.actions_left)||typeof p.has_file!=="boolean"||
+       (e.terminal?i!==lines.length-1:(![e.safe,e.mines,e.file_candidates].every(a=>Array.isArray(a)&&a.every(point))||!Array.isArray(e.action))))
+      throw Error("Unexpected EchoTrace record on line "+(i+1));
+    return e;
+  });
+}
+function stop(){clearInterval(timer);timer=null;$("play").textContent="Play"}
+function render(){
+  const e=rows[index], p=e?.terminal||e?.percept, terminal=Boolean(e?.terminal);
+  const facts=terminal?(rows[index-1]||{}):(e||{});
+  const asSet=a=>new Set((a||[]).map(String));
+  const safe=asSet(facts.safe),mines=asSet(facts.mines),possible=asSet(facts.file_candidates);
+  const visited=asSet(rows.slice(0,index+1).map(r=>(r.terminal||r.percept).pos));
+  const board=$("board");board.replaceChildren();
+  function tile(text,style,title){const s=document.createElement("span");s.className=style;s.textContent=text;s.title=title||"";board.append(s)}
+  for(let r=8;r>=1;r--){tile(r,"axis");for(let c=1;c<=8;c++){
+    const k=r+","+c,here=k===String(p?.pos),hazard=mines.has(k)||(here&&p.last_result==="MINE");
+    const symbol=here?"◎":hazard?"×":k==="1,1"?"⌂":visited.has(k)?"·":safe.has(k)?"✓":"";
+    const candidate=possible.has(k)&&!p?.has_file;
+    tile(symbol,"cell "+(hazard?"mine":safe.has(k)?"safe":"")+(here?" agent":"")+(candidate?" candidate":""),
+      "("+k+") "+(here?"Agent; ":"")+(hazard?"Mine":safe.has(k)?"Proved safe":"Unproven")+(candidate?"; possible file":""));
+  }}tile("","axis");for(let c=1;c<=8;c++)tile(c,"axis");
+  $("turn").textContent=p?(terminal?"Final outcome":"Turn "+(index+1)):"Awaiting trace";
+  const stats=$("stats");stats.replaceChildren();
+  for(const [key,value] of Object.entries({"Position":p?"("+p.pos.join(", ")+")":"—","Actions left":p?.actions_left??"—",
+    "File":p?(p.has_file?"Carrying":"Searching"):"—","Tremor":p?(p.tremor?"Detected":"Quiet"):"—","Signal":p?.signal??"—",
+    "Last result":p?.last_result??"—","Decision":terminal?"Mission over":e?.action?.join(" ")||"—","Plan":e?.plan?.mode||"—"})){
+    const dt=document.createElement("dt"),dd=document.createElement("dd");dt.textContent=key;dd.textContent=value;stats.append(dt,dd)}
+  $("ask").textContent=e?.ask||"—";$("proof").textContent=e?.proof||(terminal?"Final simulator observation.":"Open the agent’s trace to inspect its reasoning.");
+  $("extra").hidden=!e?.resolution;$("resolution").textContent=e?.resolution||"";
+  $("slider").max=Math.max(0,rows.length-1);$("slider").value=index;$("slider").disabled=rows.length<2;
+  $("prev").disabled=!index;$("next").disabled=index>=rows.length-1;$("play").disabled=rows.length<2;
+  $("deduce").disabled=!rows.some(r=>r.resolution);
+}
+function seek(n){stop();index=Math.max(0,Math.min(n,rows.length-1));render()}
+function install(raw,name){const fresh=loadRows(raw);rows=fresh;seek(0);$("notice").textContent=name+" · "+fresh.length+" recorded frames"}
+function toggle(){if(timer){stop();return}if(index===rows.length-1)index=0;render();$("play").textContent="Pause";
+  timer=setInterval(()=>{index++;render();if(index>=rows.length-1)stop()},Number($("speed").value))}
+$("play").onclick=toggle;$("prev").onclick=()=>seek(index-1);$("next").onclick=()=>seek(index+1);
+$("speed").onchange=()=>{if(timer){stop();toggle()}};$("slider").oninput=e=>seek(Number(e.target.value));
+$("deduce").onclick=()=>seek(rows.findIndex(r=>r.resolution));
+$("file").onchange=async e=>{const f=e.target.files[0];if(!f)return;const ticket=++request;stop();
+  try{if(f.size>8e6)throw Error("Choose a trace smaller than 8 MB.");const raw=await f.text();if(ticket===request)install(raw,f.name)}
+  catch(err){if(ticket===request)$("notice").textContent=err.message}e.target.value=""};
+render();
+(async()=>{const ticket=request;try{const response=await fetch("./trace.log",{cache:"no-store"});if(!response.ok)throw Error();
+ const raw=await response.text();if(ticket===request)install(raw,"trace.log")}
+ catch{if(ticket===request)$("notice").textContent="Choose Open trace and select trace.log from the agent folder."}})();
+</script></html>
